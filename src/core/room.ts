@@ -10,6 +10,7 @@ import { DefaultMessageReactions } from './message-reactions.js';
 import { DefaultMessages, Messages } from './messages.js';
 import { DefaultOccupancy, Occupancy } from './occupancy.js';
 import { DefaultPresence, Presence } from './presence.js';
+import { resolveApplyMessagePatch } from './realtime-extensions.js';
 import { RoomLifecycleManager } from './room-lifecycle-manager.js';
 import { InternalRoomOptions, RoomOptions, validateRoomOptions } from './room-options.js';
 import { DefaultRoomReactions, RoomReactions } from './room-reactions.js';
@@ -421,7 +422,14 @@ export class DefaultRoom implements Room {
     const channel = channelManager.get();
 
     // Setup features
-    this._messages = new DefaultMessages(name, options.messages, channel, this._chatApi, this._logger);
+    this._messages = new DefaultMessages(
+      name,
+      options.messages,
+      channel,
+      this._chatApi,
+      this._logger,
+      resolveApplyMessagePatch(realtime),
+    );
     this._presence = new DefaultPresence(channel, this._logger, options);
     this._typing = new DefaultTyping(options.typing, realtime.connection, channel, this._logger);
     this._reactions = new DefaultRoomReactions(channel, realtime.connection, clientIdResolver, this._logger);

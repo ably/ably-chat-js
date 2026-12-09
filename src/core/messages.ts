@@ -6,8 +6,10 @@ import { ChatMessageAction, ChatMessageEvent, ChatMessageEventType, RealtimeMess
 import { Logger } from './logger.js';
 import { Message, MessageHeaders, MessageMetadata, MessageOperationMetadata } from './message.js';
 import { parseMessage } from './message-parser.js';
+import { MessagePatchApplier } from './message-patches.js';
 import { DefaultMessageReactions, MessageReactions } from './message-reactions.js';
 import { PaginatedResult } from './query.js';
+import { ApplyMessagePatch } from './realtime-extensions.js';
 import { on, once, subscribe } from './realtime-subscriptions.js';
 import { messageFromRest } from './rest-types.js';
 import { MessagesOptions } from './room-options.js';
@@ -35,6 +37,27 @@ const MessageActionsToEventsMap: Map<ChatMessageAction, ChatMessageEventType> = 
   [ChatMessageAction.MessageUpdate, ChatMessageEventType.Updated],
   [ChatMessageAction.MessageDelete, ChatMessageEventType.Deleted],
 ]);
+
+/**
+ * The realtime action of a message that changes part of an existing message.
+ */
+const MessagePatchAction = 'message.patch';
+
+/**
+ * The realtime actions of the messages that change a chat message, other than a patch. The {@link MessagePatchApplier}
+ * is told about each of them, so that it never applies a patch to content that is out of date.
+ */
+const MessageChangeActions: ReadonlySet<string> = new Set([
+  ChatMessageAction.MessageCreate,
+  ChatMessageAction.MessageUpdate,
+  ChatMessageAction.MessageDelete,
+  'message.append',
+]);
+
+/**
+ * The channel states in which the messages on the channel are no longer being received.
+ */
+const ChannelInactiveStates = ['detached', 'suspended', 'failed'];
 
 /**
  * The order in which results should be returned when performing a paginated query (e.g. message history).
@@ -280,6 +303,13 @@ export interface Messages {
    * historical messages that occurred before the subscription was established.
    *
    * **Note**: The room must be attached for the listener to receive new message events.
+   *
+   * **Streamed messages**: A message whose content is changed by message patches, such as an AI response that is
+   * streamed token by token, is delivered as a {@link ChatMessageEventType.Created} event followed by a
+   * {@link ChatMessageEventType.Updated} event for each patch. Every event carries the whole message with the patch
+   * already applied, so a listener that handles updates needs no extra code. If a patch arrives for a message that
+   * this client has not received, such as when it subscribed partway through a stream, the latest version of the
+   * message is fetched once and delivered as an update.
    * @param listener - A callback function that will be invoked when chat message events occur.
    * @returns A {@link MessageSubscriptionResponse} object that provides:
    *          - `unsubscribe()`: Method to stop listening for message events
@@ -629,7 +659,9 @@ export class DefaultMessages implements Messages {
   private readonly _unsubscribeMessageEvents: () => void;
   private readonly _offChannelAttached: () => void;
   private readonly _offChannelUpdate: () => void;
+  private readonly _offChannelInactive: () => void;
   private readonly _reactions: DefaultMessageReactions;
+  private readonly _patches: MessagePatchApplier;
 
   /**
    * Constructs a new `DefaultMessages` instance.
@@ -638,6 +670,7 @@ export class DefaultMessages implements Messages {
    * @param channel An instance of the Realtime channel for the room.
    * @param chatApi An instance of the ChatApi.
    * @param logger An instance of the Logger.
+   * @param applyPatch The Pub/Sub SDK's `Message.applyPatch`, if the realtime client provides it.
    */
   constructor(
     roomName: string,
@@ -645,6 +678,7 @@ export class DefaultMessages implements Messages {
     channel: Ably.RealtimeChannel,
     chatApi: ChatApi,
     logger: Logger,
+    applyPatch?: ApplyMessagePatch,
   ) {
     this._roomName = roomName;
     this._options = options;
@@ -654,6 +688,15 @@ export class DefaultMessages implements Messages {
     this._listenerSubscriptionPoints = new Map<MessageListener, Promise<{ fromSerial: string }>>();
 
     this._reactions = new DefaultMessageReactions(this._logger, options, this._chatApi, this._roomName, this._channel);
+
+    this._patches = new MessagePatchApplier({
+      applyPatch,
+      fetchLatest: async (serial) => this._chatApi.getMessage(this._roomName, serial),
+      onPatched: (message) => {
+        this._emitter.emit(ChatMessageEventType.Updated, { type: ChatMessageEventType.Updated, message });
+      },
+      logger: this._logger,
+    });
 
     // Create bound listeners
     const messageEventsListener = this._processEvent.bind(this);
@@ -670,6 +713,9 @@ export class DefaultMessages implements Messages {
     this._unsubscribeMessageEvents = subscribe(this._channel, [RealtimeMessageName.ChatMessage], messageEventsListener);
     this._offChannelAttached = on(this._channel, 'attached', channelAttachedListener);
     this._offChannelUpdate = on(this._channel, 'update', channelUpdateListener);
+    this._offChannelInactive = on(this._channel, ChannelInactiveStates, () => {
+      this._patches.clear();
+    });
   }
 
   /**
@@ -719,6 +765,9 @@ export class DefaultMessages implements Messages {
 
     // Do nothing if we have resumed as there is no discontinuity in the message stream
     if (fromResume) return;
+
+    // Messages may have been missed, so the cached messages can no longer be patched safely
+    this._patches.clear();
 
     // Reset subscription points for all listeners
     const newSubscriptionStartResolver = this._subscribeAtChannelAttach();
@@ -933,6 +982,17 @@ export class DefaultMessages implements Messages {
       channelEventMessage,
     });
     const { action } = channelEventMessage;
+
+    // A patch changes part of a message, so it is turned into the full message before listeners are told about it
+    if (action === MessagePatchAction) {
+      this._patches.handlePatch(channelEventMessage);
+      return;
+    }
+
+    if (MessageChangeActions.has(action)) {
+      this._patches.handleMessage(channelEventMessage);
+    }
+
     const event = MessageActionsToEventsMap.get(action as ChatMessageAction);
     if (!event) {
       this._logger.debug('Messages._processEvent(); received unknown message action', { action });
@@ -984,6 +1044,10 @@ export class DefaultMessages implements Messages {
     // Remove specific channel state listeners using stored unsubscribe functions
     this._offChannelAttached();
     this._offChannelUpdate();
+    this._offChannelInactive();
+
+    // Forget the cached messages and abandon any fetches in flight
+    this._patches.clear();
 
     // Dispose of the reactions instance
     this._reactions.dispose();

@@ -5,8 +5,13 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ChatApi, HistoryQueryParams } from '../../src/core/chat-api.ts';
 import { ErrorCode } from '../../src/core/errors.ts';
-import { ChatMessageAction, ChatMessageEvent, ChatMessageEventType } from '../../src/core/events.ts';
-import { emptyMessageReactions, Message } from '../../src/core/message.ts';
+import {
+  ChatMessageAction,
+  ChatMessageEvent,
+  ChatMessageEventType,
+  MessageReactionType,
+} from '../../src/core/events.ts';
+import { DefaultMessage, emptyMessageReactions, Message } from '../../src/core/message.ts';
 import { DefaultMessages, OrderBy } from '../../src/core/messages.ts';
 import { Room } from '../../src/core/room.ts';
 import {
@@ -792,6 +797,364 @@ describe('Messages', () => {
     });
   });
 
+  describe('message patches', () => {
+    const serial = '01672531200000-123@abcdefghij';
+    const baseTimestamp = 1672531200000;
+    // The version serial of the n-th change to the message
+    const versionSerial = (n: number): string => `${serial}:${String(n).padStart(3, '0')}`;
+
+    const fullMessage = (
+      text: string,
+      action: ChatMessageAction = ChatMessageAction.MessageCreate,
+      versionNumber?: number,
+    ): Partial<Ably.InboundMessage> => ({
+      clientId: 'agent',
+      name: 'chat.message',
+      data: { text, metadata: { model: 'test' } },
+      serial,
+      action,
+      version: {
+        serial: versionNumber === undefined ? serial : versionSerial(versionNumber),
+        timestamp: baseTimestamp + (versionNumber ?? 0),
+      },
+      extras: { headers: { status: 'streaming' } },
+      timestamp: baseTimestamp,
+      annotations: { summary: {} },
+    });
+
+    const patch = (versionNumber: number, patches: Ably.MessagePatches): Partial<Ably.InboundMessage> =>
+      ({
+        name: 'chat.message',
+        clientId: 'agent',
+        serial,
+        action: 'message.patch',
+        version: { serial: versionSerial(versionNumber), timestamp: baseTimestamp + versionNumber, clientId: 'agent' },
+        timestamp: baseTimestamp,
+        patches,
+        annotations: { summary: {} },
+      }) as Partial<Ably.InboundMessage>;
+
+    const appendText = (versionNumber: number, text: string): Partial<Ably.InboundMessage> =>
+      patch(versionNumber, { data: [{ op: 'append', path: '/text', data: text }] });
+
+    const deliver = (context: TestContext, message: Partial<Ably.InboundMessage>) => {
+      channelEventEmitter(context.room.channel)(message);
+    };
+
+    const storedMessage = (text: string, versionNumber: number): Message =>
+      new DefaultMessage({
+        serial,
+        clientId: 'agent',
+        text,
+        metadata: { model: 'test' },
+        headers: { status: 'streaming' },
+        action: ChatMessageAction.MessageUpdate,
+        version: { serial: versionSerial(versionNumber), timestamp: new Date(baseTimestamp + versionNumber) },
+        timestamp: new Date(baseTimestamp),
+        reactions: emptyMessageReactions(),
+      });
+
+    const subscribeToEvents = (context: TestContext): ChatMessageEvent[] => {
+      const events: ChatMessageEvent[] = [];
+      context.room.messages.subscribe((event) => {
+        events.push(event);
+      });
+      return events;
+    };
+
+    it<TestContext>('should emit an updated event with the full message when a patch arrives', (context) => {
+      const events = subscribeToEvents(context);
+      const getMessage = vi.spyOn(context.chatApi, 'getMessage');
+
+      deliver(context, fullMessage(''));
+      deliver(context, appendText(1, 'Hello'));
+
+      expect(events).toHaveLength(2);
+      expect(events[0]?.type).toBe(ChatMessageEventType.Created);
+      expect(events[1]?.type).toBe(ChatMessageEventType.Updated);
+      expect(events[1]?.message).toEqual(
+        expect.objectContaining({
+          serial,
+          clientId: 'agent',
+          text: 'Hello',
+          metadata: { model: 'test' },
+          headers: { status: 'streaming' },
+          action: ChatMessageAction.MessageUpdate,
+          timestamp: new Date(baseTimestamp),
+          version: { serial: versionSerial(1), timestamp: new Date(baseTimestamp + 1), clientId: 'agent' },
+        }),
+      );
+      expect(getMessage).not.toHaveBeenCalled();
+    });
+
+    it<TestContext>('should apply many patches in order, including set and header operations', (context) => {
+      const events = subscribeToEvents(context);
+
+      deliver(context, fullMessage(''));
+      deliver(context, appendText(1, 'The'));
+      deliver(context, appendText(2, ' cat'));
+      deliver(context, patch(3, { data: [{ op: 'set', path: '/text', data: 'A dog' }] }));
+      deliver(context, appendText(4, ' sat'));
+      deliver(
+        context,
+        patch(5, {
+          data: [{ op: 'append', path: '/text', data: '.' }],
+          extras: {
+            headers: [
+              { op: 'set', key: 'status', value: 'complete' },
+              { op: 'set', key: 'tokens', value: 4 },
+            ],
+          },
+        }),
+      );
+      deliver(context, patch(6, { extras: { headers: [{ op: 'remove', key: 'tokens' }] } }));
+
+      expect(events.map((event) => event.type)).toEqual([
+        ChatMessageEventType.Created,
+        ...Array.from<ChatMessageEventType>({ length: 6 }).fill(ChatMessageEventType.Updated),
+      ]);
+      expect(events.map((event) => event.message.text)).toEqual([
+        '',
+        'The',
+        'The cat',
+        'A dog',
+        'A dog sat',
+        'A dog sat.',
+        'A dog sat.',
+      ]);
+      expect(events[5]?.message.headers).toEqual({ status: 'complete', tokens: 4 });
+      expect(events[6]?.message.headers).toEqual({ status: 'complete' });
+      expect(events[6]?.message.version.serial).toBe(versionSerial(6));
+    });
+
+    it<TestContext>('should produce events that Message.with() applies in order', (context) => {
+      const events = subscribeToEvents(context);
+
+      deliver(context, fullMessage(''));
+      deliver(context, appendText(1, 'Hello'));
+      deliver(context, appendText(2, ' there'));
+
+      const [created, first, second] = events;
+      if (!created || !first || !second) {
+        expect.unreachable('expected three events');
+      }
+      expect(created.message.with(first).with(second).text).toBe('Hello there');
+      // An older version never replaces a newer one
+      expect(created.message.with(second).with(first).text).toBe('Hello there');
+    });
+
+    it<TestContext>('should apply patches to the content of a repair update', (context) => {
+      const events = subscribeToEvents(context);
+
+      deliver(context, fullMessage(''));
+      deliver(context, appendText(1, 'The c'));
+      // The writer repairs the message with its whole content after a failed write
+      deliver(context, fullMessage('The cat sat', ChatMessageAction.MessageUpdate, 3));
+      deliver(context, appendText(4, ' down'));
+
+      expect(events.map((event) => event.message.text)).toEqual(['', 'The c', 'The cat sat', 'The cat sat down']);
+    });
+
+    it<TestContext>('should ignore a patch that is not newer than the message it patches', (context) => {
+      const events = subscribeToEvents(context);
+
+      deliver(context, fullMessage(''));
+      deliver(context, appendText(2, 'Hello'));
+      // A duplicate and an older patch
+      deliver(context, appendText(2, 'Hello'));
+      deliver(context, appendText(1, 'stale'));
+      deliver(context, appendText(3, ' there'));
+
+      expect(events.map((event) => event.message.text)).toEqual(['', 'Hello', 'Hello there']);
+    });
+
+    it<TestContext>('should not apply patches to the content of an update that is older than the cached message', (context) => {
+      const events = subscribeToEvents(context);
+
+      deliver(context, fullMessage(''));
+      deliver(context, appendText(2, 'Hello'));
+      // The stale update is still emitted, as any update is, but later patches do not build on it
+      deliver(context, fullMessage('stale', ChatMessageAction.MessageUpdate, 1));
+      deliver(context, appendText(3, ' there'));
+
+      expect(events.map((event) => event.message.text)).toEqual(['', 'Hello', 'stale', 'Hello there']);
+    });
+
+    it<TestContext>('should fetch the latest version once when a patch is for a message it has not seen', async (context) => {
+      const events = subscribeToEvents(context);
+      let resolveFetch: (message: Message) => void = () => {};
+      const getMessage = vi.spyOn(context.chatApi, 'getMessage').mockReturnValue(
+        new Promise<Message>((resolve) => {
+          resolveFetch = resolve;
+        }),
+      );
+
+      // The client subscribed mid-stream: it never saw the create, or patches 1 to 4
+      deliver(context, appendText(5, 'e'));
+      deliver(context, appendText(6, 'f'));
+      deliver(context, appendText(7, 'g'));
+
+      // Nothing can be shown until the content the patches apply to is known
+      expect(events).toHaveLength(0);
+      expect(getMessage).toHaveBeenCalledExactlyOnceWith(context.room.name, serial);
+
+      // The stored message already includes patches 5 and 6, so only patch 7 is applied to it
+      resolveFetch(storedMessage('abcdef', 6));
+      await vi.waitFor(() => {
+        expect(events).toHaveLength(1);
+      });
+      expect(events[0]?.type).toBe(ChatMessageEventType.Updated);
+      expect(events[0]?.message.text).toBe('abcdefg');
+      expect(events[0]?.message.version.serial).toBe(versionSerial(7));
+
+      // Later patches are applied without another fetch
+      deliver(context, appendText(8, 'h'));
+      expect(events[1]?.message.text).toBe('abcdefgh');
+      expect(getMessage).toHaveBeenCalledTimes(1);
+    });
+
+    it<TestContext>('should skip patches after a failed fetch until a full update arrives', async (context) => {
+      const events = subscribeToEvents(context);
+      const getMessage = vi
+        .spyOn(context.chatApi, 'getMessage')
+        .mockRejectedValue(new Ably.ErrorInfo('not found', 40400, 404));
+
+      deliver(context, appendText(5, 'e'));
+      expect(getMessage).toHaveBeenCalledTimes(1);
+      // Let the failed fetch settle
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      deliver(context, appendText(6, 'f'));
+
+      expect(events).toHaveLength(0);
+      expect(getMessage).toHaveBeenCalledTimes(1);
+
+      deliver(context, fullMessage('abcdefg', ChatMessageAction.MessageUpdate, 7));
+      deliver(context, appendText(8, 'h'));
+
+      expect(events.map((event) => event.message.text)).toEqual(['abcdefg', 'abcdefgh']);
+    });
+
+    it<TestContext>('should fetch the latest version when a patch fails to apply', async (context) => {
+      const events = subscribeToEvents(context);
+      const getMessage = vi.spyOn(context.chatApi, 'getMessage').mockResolvedValue(storedMessage('Hello there', 2));
+
+      deliver(context, fullMessage(''));
+      deliver(context, appendText(1, 'Hello'));
+      // The path does not exist in the message data, so Message.applyPatch throws
+      deliver(context, patch(2, { data: [{ op: 'append', path: '/content/0/text', data: ' there' }] }));
+
+      // The failed patch emits nothing by itself
+      expect(events.map((event) => event.message.text)).toEqual(['', 'Hello']);
+      expect(getMessage).toHaveBeenCalledExactlyOnceWith(context.room.name, serial);
+
+      await vi.waitFor(() => {
+        expect(events).toHaveLength(3);
+      });
+      expect(events[2]?.type).toBe(ChatMessageEventType.Updated);
+      expect(events[2]?.message.text).toBe('Hello there');
+
+      deliver(context, appendText(3, '!'));
+      expect(events[3]?.message.text).toBe('Hello there!');
+      expect(getMessage).toHaveBeenCalledTimes(1);
+    });
+
+    it<TestContext>('should ignore patches for a deleted message', (context) => {
+      const events = subscribeToEvents(context);
+      const getMessage = vi.spyOn(context.chatApi, 'getMessage');
+
+      deliver(context, fullMessage(''));
+      deliver(context, appendText(1, 'Hello'));
+      deliver(context, fullMessage('Hello', ChatMessageAction.MessageDelete, 2));
+      deliver(context, appendText(3, ' there'));
+
+      expect(events.map((event) => event.type)).toEqual([
+        ChatMessageEventType.Created,
+        ChatMessageEventType.Updated,
+        ChatMessageEventType.Deleted,
+      ]);
+      expect(getMessage).not.toHaveBeenCalled();
+    });
+
+    it.each(['detached', 'suspended', 'failed'] as const)(
+      'should forget cached messages when the channel becomes %s',
+      (state) => {
+        const realtime = createClient({ clientId: 'clientId', key: 'key' });
+        const chatApi = new ChatApi(realtime, makeTestLogger(), false);
+        const room = makeRandomRoom({ chatApi, realtime });
+        const context = { room } as TestContext;
+        const events = subscribeToEvents(context);
+        const getMessage = vi.spyOn(chatApi, 'getMessage').mockReturnValue(new Promise<Message>(() => {}));
+
+        deliver(context, fullMessage(''));
+        channelStateEventEmitter(room.channel)({ current: state, previous: 'attached', resumed: false });
+        deliver(context, appendText(1, 'Hello'));
+
+        // The patch is not applied to the forgotten message. The latest version is fetched instead.
+        expect(events).toHaveLength(1);
+        expect(getMessage).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it<TestContext>('should forget cached messages when the channel attaches without resuming', (context) => {
+      const events = subscribeToEvents(context);
+      const getMessage = vi.spyOn(context.chatApi, 'getMessage').mockReturnValue(new Promise<Message>(() => {}));
+
+      deliver(context, fullMessage(''));
+      context.emulateBackendStateChange({ current: 'attached', previous: 'attaching', resumed: true });
+      deliver(context, appendText(1, 'Hello'));
+      expect(events.map((event) => event.message.text)).toEqual(['', 'Hello']);
+
+      // Messages may have been missed, so the next patch cannot safely be applied to the cached message
+      context.emulateBackendStateChange({ current: 'attached', previous: 'attached', resumed: false }, true);
+      deliver(context, appendText(3, ' there'));
+
+      expect(events).toHaveLength(2);
+      expect(getMessage).toHaveBeenCalledTimes(1);
+    });
+
+    it<TestContext>('should not emit a fetched message after the room is disposed', async (context) => {
+      const messages = context.room.messages as unknown as DefaultMessages;
+      const listener = vi.fn();
+      let resolveFetch: (message: Message) => void = () => {};
+      vi.spyOn(context.chatApi, 'getMessage').mockReturnValue(
+        new Promise<Message>((resolve) => {
+          resolveFetch = resolve;
+        }),
+      );
+      const emit = vi.spyOn((messages as unknown as { _emitter: { emit: () => void } })._emitter, 'emit');
+      context.room.messages.subscribe(listener);
+
+      deliver(context, appendText(5, 'e'));
+      messages.dispose();
+      resolveFetch(storedMessage('abcde', 5));
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(emit).not.toHaveBeenCalled();
+      expect(listener).not.toHaveBeenCalled();
+    });
+
+    it<TestContext>('should ignore patches when the realtime client cannot apply them', (context) => {
+      const messages = new DefaultMessages(
+        'room',
+        { rawMessageReactions: false, defaultMessageReactionType: MessageReactionType.Distinct },
+        context.room.channel,
+        context.chatApi,
+        makeTestLogger(),
+      );
+      const getMessage = vi.spyOn(context.chatApi, 'getMessage');
+      const listener = vi.fn();
+      messages.subscribe(listener);
+
+      deliver(context, fullMessage(''));
+      deliver(context, appendText(1, 'Hello'));
+
+      expect(listener).toHaveBeenCalledTimes(1);
+      expect(getMessage).not.toHaveBeenCalled();
+      messages.dispose();
+    });
+  });
+
   describe('historyBeforeSubscribe', () => {
     it<TestContext>('should throw an error for listener history if not subscribed', async (context) => {
       const { room } = context;
@@ -1216,7 +1579,7 @@ describe('Messages', () => {
 
       // Assert - verify the listeners were unsubscribed
       await waitForUnsubscribeTimes(channel, 2); // Messages events, plus one from reactions
-      expect(mockChannelOff).toHaveBeenCalledTimes(2); // Attached and update listeners
+      expect(mockChannelOff).toHaveBeenCalledTimes(3); // Attached, update and inactive state listeners
     });
 
     it<TestContext>('should dispose and clean up all listeners and subscriptions', (context) => {

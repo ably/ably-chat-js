@@ -160,6 +160,26 @@ function ChatComponent() {
 }
 ```
 
+### Streamed messages
+
+A message can be changed after it is sent by message patches. For example, an AI agent can publish an empty message from your server with the Pub/Sub SDK and then append its response to the message text token by token. Subscribers need no extra code to show the text growing: each patch arrives as a `ChatMessageEventType.Updated` event that carries the whole message, with the patch already applied.
+
+```ts
+const messages = new Map<string, Message>();
+
+room.messages.subscribe((event) => {
+  const existing = messages.get(event.message.serial);
+  // with() keeps the newest version, so events that arrive late or twice are harmless
+  messages.set(event.message.serial, existing ? existing.with(event.message) : event.message);
+});
+```
+
+Things to know:
+
+- Patches are applied by the Pub/Sub SDK, so this needs version 3.4.0 or newer of `@ably/pubsub-device` or `@ably/pubsub-server`. A client created from `@ably/pubsub-device/modular` does not provide the function that applies patches, so with one, a patched message only changes when a full update arrives.
+- An event for a patch looks the same as an event for any other update. If your UI needs to tell a message that is still streaming from one that was edited, have the writer set a header on the message, such as `status`, and read it from `event.message.headers`.
+- If a patch arrives for a message the client has not received, such as when it subscribed partway through a stream, the SDK fetches the latest version of the message once and emits it as an update, then carries on applying patches. If it cannot work out the current content of a message, it emits nothing for that message until the next full update, rather than showing text that might be wrong.
+
 ---
 
 ## Releases

@@ -52,3 +52,26 @@ export const realtimeExtras = (extras: unknown): RealtimeExtras => {
   }
   return result;
 };
+
+/**
+ * Applies a `message.patch` to the message it patches, returning a new message that looks like the latest
+ * `message.update`. This is the signature of the Pub/Sub SDK's static `Message.applyPatch`.
+ * @internal
+ */
+export type ApplyMessagePatch = (message: Ably.Message, patch: Ably.InboundMessage) => Ably.Message;
+
+/**
+ * Finds the Pub/Sub SDK's `Message.applyPatch` for a realtime client.
+ *
+ * `@ably/pubsub-core`, the only Pub/Sub package this SDK imports, carries no implementation of it. The clients
+ * created by `@ably/pubsub-device` and `@ably/pubsub-server` expose the `Message` statics on their class, so it is
+ * read from there. A modular client does not expose them, in which case this returns `undefined`.
+ * @param realtime The realtime client.
+ * @returns The function that applies a patch, or `undefined` if the client does not provide one.
+ * @internal
+ */
+export const resolveApplyMessagePatch = (realtime: Ably.PubSubRealtimeClient): ApplyMessagePatch | undefined => {
+  const clientClass = (realtime as unknown as { constructor?: { Message?: { applyPatch?: unknown } } }).constructor;
+  const applyPatch = clientClass?.Message?.applyPatch;
+  return typeof applyPatch === 'function' ? (applyPatch as ApplyMessagePatch) : undefined;
+};
