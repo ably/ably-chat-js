@@ -1,7 +1,8 @@
+import * as Ably from '@ably/pubsub-core';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ChatClient } from '../../src/core/chat-client.ts';
-import { ChatMessageAction, ChatMessageEventType } from '../../src/core/events.ts';
+import { ChatMessageAction, ChatMessageEvent, ChatMessageEventType } from '../../src/core/events.ts';
 import { Message } from '../../src/core/message.ts';
 import { OrderBy } from '../../src/core/messages.ts';
 import { RealtimeChannelWithOptions } from '../../src/core/realtime-extensions.ts';
@@ -1291,6 +1292,121 @@ describe('messages integration', { timeout: 10000 }, () => {
       // Note that an unhandled rejection will not cause the test to fail, but it will cause the process to exit
       // with a non-zero exit code.
       await chat.rooms.release(roomName);
+    });
+  });
+
+  describe('message patches', () => {
+    // Publishes a chat message with empty text straight to the room's channel, as a server that streams a response
+    // into a message does, and returns a function that appends to its text with a patch.
+    const startStream = async (channelName: string) => {
+      const writer = ablyRealtimeClient();
+      const channel = writer.channels.get(channelName);
+      const result = await channel.publish({
+        name: 'chat.message',
+        data: { text: '', metadata: {} },
+        extras: { headers: { status: 'streaming' } },
+      });
+      const serial = result.serials[0];
+      if (!serial) {
+        expect.unreachable('expected the published message to have a serial');
+      }
+
+      return {
+        serial,
+        patch: async (patches: Ably.MessagePatches) => channel.patchMessage({ serial, patches }),
+        append: async (text: string) =>
+          channel.patchMessage({ serial, patches: { data: [{ op: 'append', path: '/text', data: text }] } }),
+        close: () => {
+          writer.close();
+        },
+      };
+    };
+
+    it<TestContext>('should receive each patch as an update with the whole message', async (context) => {
+      const room = await getRandomRoom(context.chat);
+      await room.attach();
+      const events: ChatMessageEvent[] = [];
+      room.messages.subscribe((event) => {
+        events.push(event);
+      });
+
+      const stream = await startStream(room.channel.name);
+      await stream.append('The');
+      await stream.append(' cat');
+      await stream.patch({ data: [{ op: 'set', path: '/text', data: 'A dog' }] });
+      await stream.patch({
+        data: [{ op: 'append', path: '/text', data: ' sat' }],
+        extras: { headers: [{ op: 'set', key: 'status', value: 'complete' }] },
+      });
+
+      await waitForArrayLength(events, 5);
+      stream.close();
+
+      expect(events.map((event) => event.type)).toEqual([
+        ChatMessageEventType.Created,
+        ChatMessageEventType.Updated,
+        ChatMessageEventType.Updated,
+        ChatMessageEventType.Updated,
+        ChatMessageEventType.Updated,
+      ]);
+      expect(events.map((event) => event.message.text)).toEqual(['', 'The', 'The cat', 'A dog', 'A dog sat']);
+      expect(events.every((event) => event.message.serial === stream.serial)).toBe(true);
+      expect(events[3]?.message.headers).toEqual({ status: 'streaming' });
+      expect(events[4]?.message.headers).toEqual({ status: 'complete' });
+      expect(events[4]?.message.action).toBe(ChatMessageAction.MessageUpdate);
+
+      // Each version is newer than the last, so Message.with() ends on the final text in any order
+      const [created, ...updates] = events;
+      let latest = created?.message;
+      for (const update of updates.toReversed()) {
+        latest = latest?.with(update);
+      }
+      expect(latest?.text).toBe('A dog sat');
+
+      // The stored message matches what the patches added up to
+      await vi.waitFor(
+        async () => {
+          const stored = await room.messages.get(stream.serial);
+          expect(stored.text).toBe('A dog sat');
+          expect(stored.headers).toEqual({ status: 'complete' });
+        },
+        { timeout: 5000, interval: 500 },
+      );
+    });
+
+    it<TestContext>('should catch up a client that subscribes partway through a stream', async (context) => {
+      const room = await getRandomRoom(context.chat);
+      await room.attach();
+
+      const stream = await startStream(room.channel.name);
+      await stream.append('The');
+      await stream.append(' cat');
+
+      // A second client attaches after the message was created and partly streamed
+      const lateChat = newChatClient();
+      const lateRoom = await lateChat.rooms.get(room.name);
+      await lateRoom.attach();
+      const events: ChatMessageEvent[] = [];
+      lateRoom.messages.subscribe((event) => {
+        events.push(event);
+      });
+
+      await stream.append(' sat');
+      await stream.append(' down');
+
+      await vi.waitFor(
+        () => {
+          expect(events.at(-1)?.message.text).toBe('The cat sat down');
+        },
+        { timeout: 8000, interval: 100 },
+      );
+      stream.close();
+
+      // The client never sees text that is missing the part it did not receive
+      for (const event of events) {
+        expect(event.type).toBe(ChatMessageEventType.Updated);
+        expect(['The cat sat', 'The cat sat down']).toContain(event.message.text);
+      }
     });
   });
 });
