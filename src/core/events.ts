@@ -10,7 +10,10 @@ export enum ChatMessageEventType {
   /** Fires when a new chat message is received. */
   Created = 'message.created',
 
-  /** Fires when a chat message is updated. */
+  /**
+   * Fires when a chat message is updated. This includes each change made to a message by a message patch, such as
+   * text appended to a streamed message. The event always carries the whole updated message.
+   */
   Updated = 'message.updated',
 
   /** Fires when a chat message is deleted. */
