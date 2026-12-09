@@ -1,4 +1,9 @@
 import * as Ably from '@ably/pubsub-core';
+import { vi } from 'vitest';
+
+// The real client classes expose the `Message` statics, which the Chat SDK uses to apply message patches. Applying a
+// patch is a pure function, so the mock client exposes the real implementation in the same place.
+const { Message: ActualMessage } = await vi.importActual<typeof import('@ably/pubsub-device')>('@ably/pubsub-device');
 
 const MOCK_CLIENT_ID = 'MOCK_CLIENT_ID';
 
@@ -107,6 +112,8 @@ function createMockConnection() {
 }
 
 class MockRealtime {
+  public static Message = ActualMessage;
+
   public channels: {
     get: (name: string) => ReturnType<typeof createMockChannel>;
     release: (id: string) => void;
