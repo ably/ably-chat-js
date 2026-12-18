@@ -11,12 +11,12 @@
 
 ## Validate website doc snippets
 
-To validate that the web documentation code snippets are accurate and up-to-date with the SDK source code, run the following prompts against a locally cloned copy of the [ably/docs](https://github.com/ably/docs) repository and this SDK repository.
+To validate that the web documentation code snippets are accurate and up-to-date with the SDK source code, run the following prompts against a local clone of ably/website, the private repository that holds the docs source in `apps/docs` (Ably staff only), and this SDK repository.
 
 > [!IMPORTANT]
 > These prompts should be run with the most powerful LLM available to you (e.g. Claude Opus, GPT-5, etc.) for the best results.
 
-Replace `{DOCS_PATH}` with the path to your local clone of the [ably/docs](https://github.com/ably/docs) repository and `{SDK_PATH}` with the path to your local clone of the [ably-chat-js](https://github.com/ably/ably-chat-js) SDK repository. Ensure both the local `ably/docs` and `ably-chat-js` repositories are on the `main` branch and in sync with the remote.
+Replace `{DOCS_PATH}` with the path to `apps/docs` in your local clone of ably/website and `{SDK_PATH}` with the path to your local clone of the [ably-chat-js](https://github.com/ably/ably-chat-js) SDK repository. Ensure both the local `ably/website` and `ably-chat-js` repositories are on the `main` branch and in sync with the remote.
 
 ### JavaScript
 
@@ -115,14 +115,14 @@ Create/update a markdown report file `chat_react_api_verification_report.md` wit
 4. Tag a release using [Github releases](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository#creating-a-release). The version needs to match the one from the commit. Use the "Generate release notes" button to
    add changelog notes and update as required.
 5. Ensure that the NPM Publish and CDN Deploy actions have run successfully.
-6. If you've deprecated any public methods or properties, changed public interfaces, or are uncertain about the impact of your updates, run the [Validate website doc snippets](#validate-website-doc-snippets) task locally. This will verify that the `javascript` and `react` code snippets in the web documentation (https://github.com/ably/docs) are accurate and aligned with the current SDK source. Review the generated reports and address any issues they identify.
-7. Create a PR on the [website docs](https://github.com/ably/docs) that updates the SDK version:
-   1. Update the JS and React version for the chat language selector in [src/data/languages/languageData.ts](https://github.com/ably/docs/blob/main/src/data/languages/languageData.ts#L25-L26).
-   2. Update the version used by the [examples](https://github.com/ably/docs/blob/main/examples/package.json), and the examples code if needed.
-      - you can do this by running `yarn upgrade @ably/chat@latest` from the `examples` folder
-   3. Update [ExamplesRenderer](https://github.com/ably/docs/blob/main/src/components/Examples/ExamplesRenderer.tsx#L45) `src/components/Examples/ExamplesRenderer.tsx`
+6. If you've deprecated any public methods or properties, changed public interfaces, or are uncertain about the impact of your updates, run the [Validate website doc snippets](#validate-website-doc-snippets) task locally. This will verify that the `javascript` and `react` code snippets in the web documentation (`apps/docs` in ably/website) are accurate and aligned with the current SDK source. Review the generated reports and address any issues they identify.
+7. Create a PR in ably/website, under `apps/docs`, that updates the SDK version:
+   1. Update the JS and React version for the chat language selector in `apps/docs/src/data/languages/languageData.ts`.
+   2. Update the version used by the examples in `apps/docs/examples/package.json`, and the examples code if needed.
+      - you can do this by running `pnpm update --latest @ably/chat` from `apps/docs/examples`
+   3. Update the `@ably/chat` version in `apps/docs/src/components/Examples/ExamplesRenderer.tsx`
    4. Additionally, include fixes for any documentation issues identified in the previous step.
-8. Merge any [website docs](https://github.com/ably/docs) PRs related to the changes.
+8. Merge any docs PRs in ably/website related to the changes.
 9. Update [`@ably/cli`](https://github.com/ably/cli). This SDK is used to power Chat interactions on the Ably CLI, so please update the Chat SDK version for that repo if necessary (e.g. new features, bug fixes).
 
 ## Running The Test Suite
